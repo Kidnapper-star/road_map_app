@@ -32,12 +32,16 @@ class MapScreen extends StatefulWidget {
 
 class _MapScreenState extends State<MapScreen> {
   final DatabaseReference _dbRef = FirebaseDatabase.instance.ref("raw_data");
-  final List<double> _accBuffer = [];
+  double _totalAccMagnitude = 0.0; // Сумма модулей ускорения
+  int _iterationCount = 0; // Количество итераций
   double _lastAccX = 0.0, _lastAccY = 0.0, _lastAccZ = 0.0;
   LatLng? _currentLocation;
-  Timer? _sendTimer;
+  LatLng? _lastSentLocation; // Последняя отправленная позиция
+  Timer? _accTimer; // Таймер для акселерометра
+  Timer? _sendTimer; // Таймер для отправки в Firebase
   StreamSubscription<AccelerometerEvent>? _accSub;
   List<Map<String, dynamic>> _polylinePoints = [];
+  StreamSubscription<Position>? _positionSubscription; // Для управления подпиской
 
   @override
   void initState() {
@@ -55,6 +59,7 @@ class _MapScreenState extends State<MapScreen> {
       setState(() {
         _currentLocation = LatLng(pos.latitude, pos.longitude);
       });
+      _startLocationUpdates(); // Начинаем обновление геолокации
     } catch (e) {
       print("Error initializing location: $e");
       setState(() {
@@ -63,36 +68,92 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
+  void _startLocationUpdates() {
+    // Отмена предыдущей подписки, если существует
+    _positionSubscription?.cancel();
+    _positionSubscription = Geolocator.getPositionStream(
+      locationSettings: LocationSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 10, // Обновление при изменении на 10 метров
+        timeLimit: Duration(seconds: 30), // Увеличенный таймаут до 30 секунд
+      ),
+    ).listen(
+      (Position position) {
+        setState(() {
+          _currentLocation = LatLng(position.latitude, position.longitude);
+        });
+      },
+      onError: (e) {
+        print("Error updating location: $e");
+        // Fallback на последнюю позицию, если есть
+        if (_currentLocation == null) {
+          setState(() {
+            _currentLocation = LatLng(37.4219983, -122.084); // Запасная позиция
+          });
+        }
+        // Перезапуск потока через 5 секунд
+        Future.delayed(Duration(seconds: 5), () {
+          if (mounted) _startLocationUpdates(); // Перезапуск только если виджет активен
+        });
+      },
+      onDone: () {
+        print("Position stream closed, restarting...");
+        if (mounted) _startLocationUpdates(); // Перезапуск при завершении потока
+      },
+    );
+  }
+
   void _startSensors() {
-    _accSub = accelerometerEvents.listen((event) {
-      _lastAccX = event.x;
-      _lastAccY = event.y;
-      _lastAccZ = event.z;
-      _accBuffer.add(_accMagnitude(event.x, event.y, event.z));
-      if (_accBuffer.length > 10) _accBuffer.removeAt(0);
-    }, onError: (e) {
-      print("Sensor error: $e");
+    _accTimer = Timer.periodic(Duration(milliseconds: 100), (timer) {
+      _accSub = accelerometerEvents.listen((event) {
+        _lastAccX = event.x;
+        _lastAccY = event.y;
+        _lastAccZ = event.z;
+        double magnitude = sqrt(event.x * event.x + event.y * event.y + event.z * event.z);
+        setState(() {
+          _totalAccMagnitude += magnitude;
+          _iterationCount++;
+        });
+      }, onError: (e) {
+        print("Sensor error: $e");
+      });
     });
   }
 
-  double _accMagnitude(double x, double y, double z) {
-    return sqrt(x * x + y * y + z * z);
-  }
-
-  double _movingAverage() {
-    if (_accBuffer.isEmpty) return 0;
-    return _accBuffer.reduce((a, b) => a + b) / _accBuffer.length;
+  double _getAverageShake() {
+    if (_iterationCount == 0) return 0.0;
+    double average = _totalAccMagnitude / _iterationCount;
+    _totalAccMagnitude = 0.0; // Сброс суммы
+    _iterationCount = 0; // Сброс счетчика
+    return average;
   }
 
   void _startSending() {
     _sendTimer = Timer.periodic(Duration(seconds: 3), (_) async {
       if (_currentLocation != null) {
         try {
-          await _dbRef.push().set({
-            "shake_level": _movingAverage(),
-            "latitude": _currentLocation!.latitude,
-            "longitude": _currentLocation!.longitude
-          });
+          double shakeLevel = _getAverageShake();
+          bool shouldSend = true;
+          if (_lastSentLocation != null) {
+            double distance = Geolocator.distanceBetween(
+              _lastSentLocation!.latitude,
+              _lastSentLocation!.longitude,
+              _currentLocation!.latitude,
+              _currentLocation!.longitude,
+            );
+            if (distance < 10) { // Минимальное расстояние 10 метров
+              shouldSend = false;
+            }
+          }
+          if (shouldSend) {
+            await _dbRef.push().set({
+              "shake_level": shakeLevel,
+              "latitude": _currentLocation!.latitude,
+              "longitude": _currentLocation!.longitude,
+              "processed": false,
+            });
+            _lastSentLocation = _currentLocation; // Обновляем последнюю отправленную позицию
+          }
         } catch (e) {
           print("Error sending data: $e");
         }
@@ -140,7 +201,9 @@ class _MapScreenState extends State<MapScreen> {
   @override
   void dispose() {
     _accSub?.cancel();
+    _accTimer?.cancel();
     _sendTimer?.cancel();
+    _positionSubscription?.cancel(); // Отмена подписки на геолокацию
     super.dispose();
   }
 
